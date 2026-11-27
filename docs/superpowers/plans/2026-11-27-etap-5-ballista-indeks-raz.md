@@ -34,6 +34,24 @@
 4. **Pusta strona indeksowana / chromosom tylko po stronie sondującej** — indeks bez drzew, wynik poprawny (overlap 0 wierszy, coverage 0, nearest jak polars-bio). → testy w Task 7 i Task 8.
 5. **Dwa różne zapytania pod rząd w tym samym klastrze** — rejestr nie oddaje starego indeksu, pamięć nie rośnie. → test w Task 7.
 
+## Sposób wykonania i punkty kontrolne
+
+Wykonanie: **Native** (superpowers:executing-plans), w nowej sesji. Trzy recenzje — każda przez
+świeżego podagenta `general-purpose`, model Opus, **tylko odczyt** (bez edycji, commitów, budowania
+i pomiarów), z zakresem commitów w `R`/`B` i ścieżkami do speca i planu. Raport → poprawki →
+dopiero potem następne zadanie.
+
+1. **Po Task 5 — łatki** (effort `high`): diff `vendor/`; czy algorytmy budowy i zapytań są
+   nietknięte, czy każda zmiana ma `// LOGIC PATCH (ballista-genomics): …` i wpis w sekcji
+   `LOGIC PATCHES` w `PATCH.md`, czy testy równoważności z Task 4–5 naprawdę porównują wyniki
+   (a nie np. dwa razy tę samą ścieżkę).
+2. **Po Task 7 — architektura** (effort `xhigh`): Task 1–7; czy plan overlap jest jednoetapowy,
+   indeks budowany raz (`shared`) / raz na executor (`local`), sonda równo podzielona i czytana
+   strumieniowo, brak danych w planie, brak kopii na ścieżce sonda → kernel → sink; czy dowody
+   EXPLAIN w testach mierzą to, co twierdzą. Zanim wzorzec zostanie powielony w Task 8–10.
+3. **Po Task 11, przed serią — cała gałąź** (effort `xhigh`): pełny przegląd `R` i `B` względem
+   speca, w tym audyt kopii z `TECHNICAL.md` zestawiony z kodem.
+
 ---
 
 ### Task 0: Pomiar orientacyjny i wariant COITree (bez kodu produkcyjnego)
