@@ -1,8 +1,9 @@
 # Etap 5 — Ballista: indeks budowany raz, równy podział, bez shuffle (projekt)
 
-Data: 2026-11-27 · Status: do akceptacji · Repozytoria: `ballista-genomics` (main 8be5473),
-`genomics-engines-bench` (main 9b92f7f), dokumenty robocze w `distributed-polars-bio`.
-Sail jest poza zakresem tego etapu (osobny etap, ten sam wzorzec).
+Data: 2026-11-27 · Status: zaakceptowany, zrewidowany po recenzji technicznej ·
+Repozytoria: `ballista-genomics` (main 8be5473), `genomics-engines-bench` (main 9b92f7f),
+dokumenty robocze w `distributed-polars-bio`. Sail jest poza zakresem tego etapu (osobny etap,
+ten sam wzorzec).
 
 ## 1. Cel i uzasadnienie
 
@@ -23,6 +24,10 @@ rozdzielone między procesy/maszyny.
 Uzasadnienie: obecny podział pracy jest nieoptymalny (sekcja 2), a aspekt naukowy pracy to
 wydajna implementacja, dobór algorytmów i rzetelne benchmarki.
 
+Słownik: „kernel polars-bio” = kod biblioteki `datafusion-bio-function-ranges`
+(biodatageeks/datafusion-bio-functions), z której zbudowany jest silnik polars-bio (polars-bio
+0.37 z v0.24.0); Ballista używa jej zvendorowanej kopii v0.25.0 (port na DataFusion 55).
+
 ## 2. Stan obecny (diagnoza)
 
 Potwierdzone w kodzie i w pomiarach diagnostycznych z 27.11.2026 (EXPLAIN ANALYZE; Apple M3 Max,
@@ -34,246 +39,291 @@ Potwierdzone w kodzie i w pomiarach diagnostycznych z 27.11.2026 (EXPLAIN ANALYZ
 | nearest, coverage | scheduler wczytuje całe df2, skleja (`concat_batches`), wkleja do planu każdego zadania jako IPC (`codec_io.rs`, `bio_phys_codec.rs`, `coverage_node.rs`); strażnik rozmiaru robi wyrzucane kodowanie (`broadcast.rs`) | indeks budowany w każdym zadaniu; kopie: zbieranie, sklejanie, kodowanie ×(1 + zadania), `bytes.to_vec()` + dekodowanie; twardy limit gRPC; nearest buduje dodatkowo nieużywany indeks w schedulerze |
 | merge, subtract | `KeyPartitioned(contig)` w zvendorowanych `MergeExec`/`SubtractExec` (`merge.rs:155`, `subtract.rs:208`) → shuffle po chromosomie | równoległość ≤ liczba chromosomów, nierówne obciążenie (chr19 = 36% zbioru 5); pełne zebranie partycji do `Vec<(i64,i64)>` per chromosom |
 | wynik | zawsze zapisywany na dyski executorów (IPC + LZ4); klient pobiera części po zakończeniu zadania, po kolei; przy wysyłce executor dekoduje plik i ponownie kompresuje LZ4 (wpisane na sztywno w `flight_service.rs`) | overlap 7-8 (307 mln wierszy ≈ 15 GB Arrow), P=8: obliczenia 4,8 s, dostarczenie do 50 s |
-| pomiar | `bench_client` i runner polars-bio trzymają cały wynik w pamięci klienta, suma kontrolna po zatrzymaniu zegara | duże scenariusze nie mieszczą się w pamięci; polars-bio „stream” (liczenie wierszy) jest jedynym odniesieniem, które nie przenosi wyniku |
+| pomiar | `bench_client` (`bench_client.rs`) i runner polars-bio trzymają cały wynik w pamięci klienta, suma kontrolna po zatrzymaniu zegara | duże scenariusze nie mieszczą się w pamięci; polars-bio „stream” (liczenie wierszy) jest jedynym odniesieniem, które nie przenosi wyniku |
 
-Dane wejściowe (databio-8p z polars-bio-bench): każdy zbiór to 8 plików Parquet o równej liczbie
-wierszy, **po jednej grupie wierszy (row group) na plik**, z indeksem stron (offset + column
-index, zapis parquet-mr). Pliki **nie są posortowane** — każdy zawiera wszystkie chromosomy
-w losowej kolejności.
+Dane wejściowe (databio-8p z polars-bio-bench): każdy zbiór to 8 plików Parquet o **prawie
+równej** liczbie wierszy (różnice rzędu kilku wierszy, np. ex-anno 149 285–149 287),
+**po jednej grupie wierszy (row group) na plik**, z indeksem stron (offset + column index,
+zapis parquet-mr). Pliki **nie są posortowane** — każdy zawiera wszystkie chromosomy w losowej
+kolejności.
 
 ## 3. Cele, nie-cele, anty-cele
 
 **Cele**
 - Wzorzec z sekcji 1 dla pięciu operacji: overlap, nearest, coverage, subtract, merge.
-- Dwa tryby indeksu za przełącznikiem, oba mierzone: `shared` (raz i przekazany) i `local`
-  (każdy executor buduje sam).
+- Dwa tryby indeksu za przełącznikiem, oba mierzone: `shared` (raz i przekazany przez plik) i
+  `local` (każdy executor buduje sam).
 - Tryb wyniku A (liczba wierszy + suma kontrolna przy danych) w Balliście i polars-bio.
 - Seria pomiarowa na scenariuszach z polars-bio-bench (sekcja 6.8).
 - Audyt kopii Arrow dla nowego kodu, z tabelą przejść w dokumentacji technicznej.
 
 **Nie-cele**
 - Sail (osobny etap).
-- Wiele maszyn (adresy 127.0.0.1/localhost w `ballista_node.rs` zostają).
+- Wiele maszyn (adresy 127.0.0.1/localhost w `ballista_node.rs` zostają; blokada pliku działa
+  na jednym hoście — sekcja 6.3).
 - Tryb wyniku B (zapis do Parquetu przez executory) i C (cały wynik strumieniowo do klienta) —
   później.
-- Zmiany w polars-bio, wysyłanie łatek upstream, fork Ballisty lub DataFusion.
+- Zmiany w samym polars-bio (paczka, build, upstream), fork Ballisty lub DataFusion.
 - Wybór mniejszej strony indeksu w nearest, coverage, subtract.
 
 **Anty-cele** (porażka, nawet jeśli wszystko działa)
 - Podział danych po chromosomie albo po zakresach genomu wymagający shuffle.
-- Dane wejściowe przechodzące przez shuffle; indeks budowany w każdym zadaniu.
+- Dane wejściowe przechodzące przez shuffle; indeks budowany w każdym zadaniu (w trybie
+  `shared`).
 - Cały zbiór wejściowy zmaterializowany gdziekolwiek. Wyjątki z natury algorytmu: strona
   indeksowana (indeks i jej dane muszą być w pamięci, raz na proces) oraz 1/P zbioru w fazie 1
   merge (sortowanie tego wymaga). Większe wejście nigdy nie jest zbierane w całości.
 - Dane w planie zadania.
-- Benchmark, w którym silniki konsumują wynik w różny sposób.
+- Benchmark, w którym silniki konsumują wynik w różny sposób albo liczą różnymi wariantami
+  kompilacji tego samego kernela (sekcja 6.8).
 
 ## 4. Ograniczenia
 
 - Ballista 55.0.0, DataFusion 55.2.0, zvendorowany `datafusion-bio-function-ranges` 0.25.0;
   integracja jako rozszerzenie (kodeki, własne węzły, własny binarny `ballista_node`), bez
   zmian w Balliście i DataFusion.
-- Łatki w kodzie zvendorowanym — tylko w naszym repo, opisane w `vendor/PATCH.md` jak dotąd.
-  Dochodzi zvendorowanie `coitrees` 0.4.0 (sekcja 6.3).
+- **Łatki w kodzie zvendorowanym (tylko w naszym repo, nic upstream):**
+  - Dotychczas wyłącznie widoczność (`pub`, reeksporty).
+  - **Nowość tego etapu — łatki LOGIKI w `datafusion-bio-function-ranges`**, dozwolone wyłącznie
+    tam, gdzie nie da się inaczej podać gotowego indeksu: (1) konstruktor `IntervalJoinExec`
+    przyjmujący gotową stronę budującą (indeks + dane), (2) przechowywanie tablic
+    `NearestIntervalIndex` i `CountOverlapIndex` w pożyczonej pamięci (plik zmapowany), zamiast
+    własnych `Vec`. Algorytmy sondowania bez zmian.
+  - Zvendorowanie `coitrees` 0.4.0 (biblioteka zewnętrzna, nie kod polars-bio) z łatką:
+    `#[repr(C)]` węzłów, konstruktor z surowych części, wariant przechowywania pożyczonego.
+    Algorytm drzewa bez zmian.
+  - **Wymóg oznaczenia:** każda łatka logiki opisana w osobnej, wyróżnionej sekcji
+    „LOGIC PATCHES (not visibility-only)” na początku `vendor/PATCH.md` (co, gdzie, dlaczego nie
+    dało się inaczej, dowód braku zmiany algorytmu: testy wyroczni), z odwołaniem w
+    `TECHNICAL.md` i README repozytorium `ballista-genomics`. Każde miejsce w kodzie oznaczone
+    komentarzem `// LOGIC PATCH (ballista-genomics): …`.
 - Trzy repozytoria w całości po angielsku (kod, komentarze, README, commity); komunikaty
   commitów bez stopek współautorstwa.
 - Maszyna walidacyjna: 7,4 GB RAM, WSL z limitem 5 GB, 4 rdzenie fizyczne (8 wątków). Runner
   CI ma 2 vCPU (testy wymagające więcej executorów są pomijane, jak dziś).
-- Kernele polars-bio (COITrees, indeks nearest, sweep merge) używane wszędzie, gdzie wzorzec
-  na to pozwala; świadomy wyjątek: subtract (sekcja 6.4).
+- Kernele polars-bio używane wszędzie, gdzie wzorzec na to pozwala; świadomy wyjątek: subtract
+  (sekcja 6.4).
 
 ## 5. Rozważane podejścia
 
 **Skąd executory mają indeks**
 - *Raz i przekazany* (`shared`) — wybrane, jako tryb domyślny.
 - *Każdy executor buduje sam ze wspólnego magazynu* (`local`) — wybrane, jako drugi mierzony
-  tryb. Gotowy indeks bywa większy od danych (ex-anno: indeks 65,7 MB w pamięci, Parquet ok.
-  10 MB, budowa 39 ms), więc opłacalność trybu `shared` zależy od rozmiarów i wymaga pomiaru.
+  tryb. Gotowy indeks bywa większy od danych (węzły COITree ok. 1,5–2× danych; ex-anno: indeks
+  65,7 MB w pamięci, Parquet ok. 10 MB, budowa 39 ms), więc opłacalność `shared` wymaga pomiaru.
 
 **Jak w trybie `shared` indeks dociera do executorów**
-- *W1: plik we wspólnym magazynie* — **wybrane**. Indeks zapisany raz jako nieskompresowany plik
-  Arrow, executor ładuje go raz na proces (mapowanie pamięci), zadania współdzielą przez `Arc`.
-  Między etapami jedzie tylko jeden mały rekord ze ścieżką. Bez Flight, LZ4, limitu gRPC; na
-  jednym hoście jedna fizyczna kopia w pamięci podręcznej systemu.
-- *W2: natywny broadcast Ballisty* (etap broadcast + `ShuffleReaderExec`) — odrzucone: dysk + LZ4,
-  ponowna kompresja przy pobraniu zdalnym, pobranie w każdym zadaniu zamiast raz na executor.
+- *W1: plik we wspólnym magazynie* — **wybrane**: nieskompresowany plik Arrow, mapowany do
+  pamięci, raz na proces; bez Flight, LZ4, limitu gRPC; na jednym hoście jedna fizyczna kopia w
+  pamięci podręcznej systemu.
+- *W2: natywny broadcast Ballisty* — odrzucone: dysk + LZ4, ponowna kompresja przy pobraniu
+  zdalnym, pobranie w każdym zadaniu.
 - *Indeks w planie zadania* (jak dziś dane w nearest/coverage) — odrzucone: kopia na zadanie,
   limit gRPC, praca w schedulerze.
 
+**Kto i kiedy buduje indeks w trybie `shared`**
+- *Osobny etap Ballisty (etap 0 → etap 1)* — odrzucone po recenzji: nie da się go wymusić.
+  `EnforceDistribution` (DataFusion 55.2, `enforce_distribution.rs:832-844, 786-810`) usuwa
+  `CoalescePartitionsExec` nad dzieckiem o jednej partycji, więc „szew” znika i każde z P zadań
+  buduje indeks u siebie; pod AQE prosty skan poniżej progu broadcastu jest dodatkowo wcielany
+  do etapu (`distributed_exchange.rs:94-108`).
+- *Dwa osobne zapytania Ballisty (budowa, potem sondowanie)* — odrzucone: dodatkowy narzut
+  zapytania, koordynacja po stronie klienta.
+- *Jeden etap + plik-blokada* — **wybrane**: pierwsze zadanie buduje i zapisuje plik, pozostałe
+  czekają i mapują gotowy plik (sekcja 6.3). Plan jest jednoetapowy, więc odporny na AQE.
+
 **subtract**
 - *(a) kernel polars-bio*: każdy executor zbiera i sortuje swoje 1/P df1 — bez strumienia.
-- *(b) własny subtract strumieniowy na COITree df2* — **wybrane**: ten sam wzorzec co overlap
-  (indeks + strumień), poprawność sprawdzana względem polars-bio.
+- *(b) własny subtract strumieniowy na COITree df2* — **wybrane**: ten sam wzorzec co overlap,
+  poprawność sprawdzana względem polars-bio.
 
 **merge** (jedno wejście, brak indeksu)
 - *Dwie fazy: równoległe sortowanie i sklejanie równych części, scalenie posortowanych wyników
-  na końcu* — **wybrane**: jedyny wariant bez wymiany danych przed końcem; drogie sortowanie
-  równolegle, faza końcowa liniowa.
-- *Po chromosomie* (dziś) — odrzucone (anty-cel).
-- *Po zakresach genomu z próbkowaniem* — odrzucone: wymaga shuffle.
+  na końcu* — **wybrane**: jedyny wariant bez wymiany danych przed końcem.
+- *Po chromosomie* (dziś) — odrzucone (anty-cel). *Po zakresach genomu* — wymaga shuffle.
 
 **Tryb wyniku w pomiarach**
 - *A: wynik zostaje przy danych — liczba wierszy (+ suma kontrolna w przebiegu walidacyjnym)* —
-  **wybrane** jako główny: dokładny odpowiednik pomiaru polars-bio „stream”.
-- *B: zapis do Parquetu przez executory* — później, jako drugi tryb.
-- *C: cały wynik strumieniowo do klienta* — odłożone (koszt ograniczony przez sieć, wymaga
-  obejścia mechanizmu pobierania wyniku w Balliście).
+  **wybrane** jako główny: odpowiednik pomiaru polars-bio „stream”.
+- *B: zapis do Parquetu przez executory* — później. *C: cały wynik do klienta* — odłożone.
 
 **Strona indeksu w overlap**
 - *Zawsze mniejsze wejście, z przełącznikiem „zawsze df2”* — **wybrane**: zasada mniejszego
-  wejścia + możliwość uczciwego porównania z polars-bio (który indeksuje zawsze df2), żeby zysk
-  z wyboru strony mierzyć osobno od zysku z rozproszenia.
+  wejścia + uczciwe porównanie z polars-bio (który indeksuje zawsze df2).
+
+**Jak podać gotowy indeks kernelowi overlap**
+- *Łatka logiki: konstruktor `IntervalJoinExec` z gotową stroną budującą* — **wybrane**:
+  wykonuje się oryginalny kod sondujący (`IntervalJoinStream`), co zachowuje uczciwość porównania.
+- *Własna pętla sondująca w naszym crate* — odrzucone: inny kod niż polars-bio, różnice
+  wydajności nie do odróżnienia od różnic architektury.
 
 ## 6. Projekt
 
-### 6.1 Wspólny kształt planu
+### 6.1 Kształt planu
 
 ```
-tryb shared (overlap, nearest, coverage, subtract):
-  etap 0 (1 zadanie):  IndexBuild(wejście indeksowane)  ── zapis pliku indeksu ──► wspólny magazyn
-                          └─► 1 wiersz: {ścieżka, wiersze, bajty, czas budowy}
-  etap 1 (P zadań):    IndexedProbe(rekord z etapu 0, RowRangeScan(większe wejście, część i/P))
-                          └─► ResultSink (tryb A)  ──►  P wierszy {rows[, checksum]}  ──► klient sumuje
+overlap, nearest, coverage, subtract — JEDEN etap, P zadań (oba tryby indeksu):
+  IndexedProbe( źródło indeksu,  DataSourceExec[RowRangeParquetSource, P grup plików] )
+      └─► ResultSink (tryb A)  ──►  P wierszy {rows, checksum}  ──►  klient sumuje
+  źródło indeksu:
+    shared: plik w BIO_INDEX_DIR/<query_id>/ — pierwsze zadanie buduje pod blokadą, reszta mapuje
+    local:  pierwsze zadanie w procesie buduje w pamięci, reszta zadań procesu współdzieli
 
-tryb local:
-  etap 1 (P zadań):    IndexedProbe(ścieżki wejścia indeksowanego, RowRangeScan(...)) → ResultSink
-                       (pierwsze zadanie w procesie buduje indeks, pozostałe biorą go z pamięci procesu)
-
-merge:
-  etap 1 (P zadań):    RowRangeScan(część i/P) → PartialMerge (sortuje i skleja; wyjście posortowane)
-  etap 2 (1 zadanie):  scalenie posortowanych strumieni (SortPreservingMergeExec) → FinalMerge → ResultSink
+merge — dwa etapy:
+  etap 1 (P zadań): PartialMerge( DataSourceExec[RowRangeParquetSource, P grup] )  → wyjście posortowane
+  etap 2 (1 zadanie): SortPreservingMergeExec → FinalMerge → ResultSink
 ```
 
-Scheduler w czasie planowania czyta wyłącznie metadane (stopki Parquetu: liczby wierszy, grupy
-wierszy) — żadnych danych.
+Scheduler w czasie planowania czyta wyłącznie metadane (stopki Parquetu) — żadnych danych.
 
-Pułapki znane z etapu 4, które ten kształt musi obejść:
-- **Granica etapu musi być granicą etapu Ballisty.** Jeśli `IndexBuild` (1 partycja) będzie
-  zwykłym dzieckiem węzła o P partycjach, każde z P zadań wykona go u siebie i indeks powstanie
-  P razy. Granicę trzeba wymusić tak, jak dziś robi to `CoalescePartitionsExec` w overlap
-  (Ballista tnie tam plan na etapy), i sprawdzić w EXPLAIN.
-- **Rekord z etapu 0 nie może być zawężany do partycji zadania.** Ballista 55 przed wysłaniem
-  zadania zawęża liście planu do partycji tego zadania (`restrict_plan_to_partitions`) —
-  dokładnie to w etapie 4 psuło `Auto` w overlap. Każde zadanie etapu 1 musi widzieć cały
-  (jednowierszowy) wynik etapu 0.
-- **AQE jest włączone** (`ADAPTIVE_QUERY_PLANNER = true`): sprawdzić, że reguły adaptacyjne nie
-  zmieniają kształtu planu (np. nie scalają ani nie dzielą partycji etapu sondującego).
+Zasady wynikające z mechaniki Ballisty 55 (sprawdzone w źródłach):
+- **Wejście sondujące musi być `DataSourceExec` z `FileScanConfig`.** Ballista zawęża zadanie do
+  jego partycji tylko dla swoich typów liści (`ShuffleReaderExec`, `DataSourceExec` z plikami
+  lub pamięcią, `PlaceholderRow`, `Empty`; `task_builder.rs:236-262`). Własny liść „po cichu”
+  zostaje z pełną liczbą partycji i każde zadanie przeczytałoby wszystkie P części.
+- **Wejście indeksowane czytane wewnątrz węzła `IndexedProbe`** (ścieżki w parametrach węzła),
+  nigdy jako wielopartycyjne dziecko w planie.
+- **Rekord/dziecko wymagające `SinglePartition` nie jest zawężane** (`task_builder.rs:191-212`) —
+  dotyczy fazy 2 merge.
+- **AQE zostaje włączone** (domyślne w Ballista 55); kształt planu sprawdzany testami EXPLAIN na
+  ścieżce AQE. Scalanie partycji przez AQE (`coalesce_partitions.rs`, domyślnie wyłączone)
+  przypięte jawnie jako wyłączone. Wyłączenie AQE tylko, jeśli udowodnimy, że psuje plan —
+  wtedy z opisem w `TECHNICAL.md`.
 
-Każde zapytanie niesie w ładunku (`DistPayload`) unikalny identyfikator nadany przez klienta;
-służy do nazwania katalogu pliku indeksu i jako klucz w rejestrze indeksów procesu.
+Każde zapytanie niesie w ładunku (`DistPayload`) unikalny identyfikator nadany przez klienta
+(`query_id`): nazwa katalogu pliku indeksu i klucz w rejestrze indeksów procesu.
 
-### 6.2 Równy podział większego wejścia (`RowRangeScan`)
+### 6.2 Równy podział większego wejścia
 
-- Liczba wierszy całego wejścia ze stopek Parquetu; podział na P ciągłych zakresów o równej
-  liczbie wierszy (±1), każdy zakres rozpisany na odcinki (plik, grupa wierszy, przesunięcie,
-  liczba wierszy).
-- Odczyt odcinka przez `ParquetAccessPlan` + `RowSelection`; indeks stron w plikach pozwala
-  pominąć strony spoza zakresu. Wejście czytane paczkami, bez sklejania.
-- Uwaga: `PartitionedFile::extensions` (gdzie DataFusion trzyma plan dostępu) nie jest
-  serializowane przez `datafusion-proto`, więc zakresy muszą jechać w parametrach naszego węzła
-  (kodek) i być zamieniane na plan dostępu po stronie executora.
-- Przy P ∈ {1, 2, 4, 8} i danych databio-8p zakresy pokrywają się z plikami; przy innym P podział
-  wchodzi do środka grupy wierszy.
+- Węzeł odczytu: standardowy `DataSourceExec` + `FileScanConfig` z P grupami plików, z własnym
+  `FileSource` opakowującym `ParquetSource` (`RowRangeParquetSource`), który niesie zakresy
+  wierszy.
+- Serializacja: `RowRangeParquetSource::try_to_proto` zostaje domyślne (`Ok(None)`), więc
+  `datafusion-proto` przekazuje go naszemu kodekowi (`physical_plan/mod.rs:1239-1251`); kodek
+  niesie zakresy, a po stronie executora odtwarza je jako rozszerzenie `ParquetAccessPlan`
+  (`RowSelection`) dla każdego pliku. (`PartitionedFile::extensions` nie jest serializowane —
+  `proto.rs:66-91` — dlatego zakresy jadą w kodeku.)
+- `repartitioned()` zwraca `None`: `EnforceDistribution` (uruchamiany ponownie przez AQE) nie
+  może przeciąć grup po bajtach.
+- Reguła podziału: jeśli podział po całych plikach daje nierównowagę ≤ 0,1% (np. P ∈ {1, 2, 4, 8}
+  na databio-8p), grupy = całe pliki bez wyboru wierszy; w przeciwnym razie ciągłe zakresy
+  wierszy o równej liczbie (±1), rozpisane na (plik, grupa wierszy, przesunięcie, liczba), z
+  pomijaniem stron dzięki indeksowi stron.
 
-### 6.3 Indeks: tryby `shared` i `local`
+### 6.3 Indeks
 
-**Plik indeksu (tryb `shared`).** Jeden nieskompresowany plik Arrow IPC w katalogu
-`BIO_INDEX_DIR` (wspólny magazyn; na jednym hoście katalog lokalny), w podkatalogu
-jednoznacznym dla zapytania. Zawartość:
-- dane strony indeksowanej (tylko kolumny potrzebne w wyniku) — potrzebne w overlap i nearest,
-  bo indeks wskazuje wiersze po pozycji; w coverage zbędne;
-- struktury indeksu jako kolumny Arrow: węzły COITree per chromosom (overlap, coverage, subtract),
-  `NearestIntervalIndex` (drzewo + `by_start` + `prefix_max_end`; `by_end` liczone leniwie jak
-  dziś), `CountOverlapIndex` (`starts`, `ends`) dla count;
+**Plik indeksu (tryb `shared`).** Nieskompresowany plik Arrow IPC w `BIO_INDEX_DIR/<query_id>/`.
+Zawartość:
+- dane strony indeksowanej (tylko kolumny potrzebne w wyniku) — overlap i nearest (indeks wskazuje
+  wiersze po pozycji); w coverage zbędne;
+- struktury indeksu jako kolumny Arrow: węzły COITree per chromosom; w overlap klucze to haszy
+  `u64` chromosomu z `create_hashes` o stałych ziarnach (`interval_join.rs:134-138`), zapisywane
+  wprost; `NearestIntervalIndex` (drzewo, `by_start`, `prefix_max_end`, `by_end` — wszystko
+  liczone raz i zapisane w pliku, żeby `by_end` nie powstawał w każdym procesie);
+  `CountOverlapIndex` (`starts`, `ends`);
 - nagłówek: magia, wersja formatu, wariant COITree (avx/neon/basic), rozmiar węzła, typ indeksu;
-  niezgodność = błąd zapytania, nie ciche złe wyniki.
+  niezgodność = błąd zapytania.
 
-**Serializacja COITree.** Pola `COITree` w `coitrees` 0.4.0 są prywatne i bez serde → zvendorować
-`coitrees` i dodać minimalne API „surowe części ↔ drzewo” (bez zmiany algorytmu). Konstruktory
-i widoczność `NearestIntervalIndex`/`CountOverlapIndex` — łatki w zvendorowanym
-`datafusion-bio-function-ranges`. Obie łatki opisane w `vendor/PATCH.md`.
+**Protokół pliku-blokady (jeden host).**
+1. Każde zadanie wylicza ścieżkę z `query_id` i parametrów indeksu.
+2. Pierwsze próbuje atomowo utworzyć plik blokady (`create_new`); kto wygra — buduje indeks
+   (czytając stronę indeksowaną strumieniowo), zapisuje do pliku tymczasowego i atomowo zmienia
+   nazwę na docelową; na błąd zapisuje znacznik błędu.
+3. Pozostałe czekają na plik docelowy albo znacznik błędu (z limitem czasu), potem mapują plik.
+4. Wiele maszyn wymagałoby atomowego tworzenia na wspólnym magazynie (np. warunkowy zapis w
+   object storage) — poza zakresem; ograniczenie opisane.
 
-**Ładowanie.** Plik mapowany do pamięci; dane Arrow bez kopiowania (`FileDecoder` z arrow-ipc).
-Węzły drzewa: **preferowane bez kopiowania** (łatka pozwalająca drzewu działać na pożyczonym,
-zmapowanym buforze) — wtedy na jednym hoście wszystkie executory współdzielą te same strony
-pamięci. Wariant awaryjny: jedna kopia (`memcpy`) na proces, udokumentowana jako jedyna kopia
-indeksu. Powód preferencji: przy P executorach po 1 slocie kopia na proces to P kopii indeksu
-(nearest/coverage 7-8 indeksują ex-rna, 9,9 mln wierszy — kilkaset MB na kopię), co przy 5 GB
-może nie zmieścić się w pamięci.
+**Ładowanie.** `mmap` + `FileDecoder` z arrow-ipc z `require_alignment = true` (domyślne `false`
+po cichu kopiuje źle wyrównane bufory — `reader.rs:1032-1063`); asercja wyrównania (węzły AVX:
+32 B). Węzły drzewa i tablice nearest/count **bez kopiowania** (pożyczona pamięć — łatki z
+sekcji 4), więc na jednym hoście wszystkie executory współdzielą te same strony. Rozmiar
+orientacyjny: ex-rna jako strona indeksowana ≈ 300+ MB węzłów (Basic) + ok. 360 MB tablic nearest
+— przy P kopiach nie zmieściłoby się w 5 GB, stąd wymóg braku kopii.
 
-**Pamięć procesu executora.** Rejestr indeksów w procesie (`Arc`): pierwsze zadanie ładuje
-(`shared`) albo buduje (`local`), pozostałe czekają i współdzielą. Wymóg: pamięć nie rośnie między
-zapytaniami (wpis zwalniany po zapytaniu); pliki indeksu usuwane po zapytaniu.
+**Rejestr indeksów w procesie executora.** Klucz `query_id` (+ parametry); pierwsze zadanie
+ładuje (`shared`) albo buduje (`local`), pozostałe czekają i współdzielą przez `Arc`. Pamięć nie
+rośnie między zapytaniami (wpis zwalniany, gdy przychodzi nowy `query_id` albo po zapytaniu);
+pliki indeksu usuwane po zapytaniu.
 
-**Tryb `local`.** Ten sam węzeł sondujący; zamiast rekordu z etapu 0 dostaje ścieżki wejścia
-indeksowanego i parametry, czyta je wprost ze wspólnego magazynu (strumieniowo) i buduje indeks
-tą samą funkcją co etap 0. Jeden etap. Przy P executorach po 1 slocie indeks powstaje P razy —
-to właśnie mierzymy.
+**Tryb `local`.** Ten sam węzeł `IndexedProbe`, bez pliku i blokady: pierwsze zadanie w procesie
+czyta stronę indeksowaną ze wspólnego magazynu i buduje indeks tą samą funkcją co w `shared`.
+Przy P executorach po 1 slocie indeks powstaje P razy — to właśnie mierzymy.
 
 ### 6.4 Operacje
 
 **overlap.** Strona indeksowana: mniejsze wejście (suma wierszy ze stopek; remis → df2) albo
 zawsze df2 (`BIO_OVERLAP_INDEX_SIDE=smaller|right`). Wynik zawsze w schemacie
 `chrom_1, start_1, end_1, chrom_2, start_2, end_2` z `_1` = df1 niezależnie od strony indeksu.
-Sondowanie: kernel strumieniowy z zvendorowanego crate'a (`interval_tree.rs`), paczka po paczce.
-Zastępuje `collect_left_at_planning` i ścieżkę `CollectLeft`.
+Kernel: `IntervalJoinExec`/`IntervalJoinStream` (`interval_join.rs`; dziś budują indeks sami w
+`collect_left_input`, `:605-688`, do prywatnego `JoinLeftData`) — **łatka logiki**: konstruktor
+przyjmujący gotowy `JoinLeftData` (indeks + dane strony budującej). Sondowanie paczka po paczce,
+bez zmian. Zastępuje `collect_left_at_planning` i ścieżkę `CollectLeft`.
 
-**nearest.** Indeksowane df2 (wymóg znaczenia operacji). `NearestIntervalIndex` + dane df2;
-sondowanie df1 strumieniowo. Konwencja stron i `strict` jak dziś (`scenario.rs`). Usuwa
-osadzanie df2 w planie.
+**nearest.** Indeksowane df2. `NearestIntervalIndex` + dane df2 z pliku (łatka: pożyczona
+pamięć); sondowanie df1 strumieniowo. Konwencja stron i `strict` jak dziś (`scenario.rs`).
+Kopia start/end strony indeksowanej w `get_nearest_stream` (`nearest.rs` ok. 283-291) — usunąć,
+jeśli łatka pozwoli, inaczej opisać w audycie.
 
 **coverage.** Indeksowane df2; sam indeks (COITree albo `CountOverlapIndex`), bez danych.
-Usuwa zbieranie df2 w schedulerze (`DistCoverageProvider::scan`) i `DistCoverageExec` w obecnej
-postaci.
+Kernel: `get_stream`/`get_count_stream` (`interval_tree.rs:197-318`). Usuwa zbieranie df2 w
+schedulerze (`DistCoverageProvider::scan`) i obecną postać `DistCoverageExec`.
 
-**subtract (wariant b).** Indeksowane df2 (COITree zbudowany tą samą funkcją co w polars-bio).
-Dla każdej paczki df1: dla każdego przedziału zapytanie o nakładające się przedziały df2,
-posortowanie trafień po początku, wypisanie niepokrytych fragmentów. Semantyka `strict`/`weak`,
-współrzędne 0-based półotwarte i schemat wyniku — identyczne z polars-bio; df2 może zawierać
-przedziały nakładające się nawzajem. Poprawność: testy wyroczni (`coverage_subtract_oracle.py`)
-i suma kontrolna względem polars-bio.
+**subtract (wariant b).** Indeksowane df2 (COITree tą samą funkcją co w polars-bio). Dla każdej
+paczki df1: dla każdego przedziału zapytanie o nakładające się przedziały df2 (zawężenie
+zapytania jak w `interval_tree.rs:227-230`, warunek `strict`: `rs < le && re > ls`),
+posortowanie trafień, wypisanie niepokrytych fragmentów. Zgodność z polars-bio (`subtract.rs`):
+- puste przedziały df2 dzielą przedziały df1 (`subtract.rs:420-428`);
+- COITree jest na `i32`, polars-bio subtract na `i64` (ze specjalnym `i64::MAX`): współrzędne
+  spoza zakresu `i32` → jawny błąd zapytania;
+- dodatkowe kolumny df1 (`has_extra_cols`) przechodzą do wyniku (`take` po wierszu df1);
+- df2 może zawierać przedziały nakładające się nawzajem.
+Poprawność: wyrocznie (`coverage_subtract_oracle.py`) i suma kontrolna względem polars-bio.
 
 **merge (dwie fazy).**
-- Faza 1 (P zadań): `PartialMerge` na zakresie wierszy — logika kernela polars-bio (zebranie
-  per chromosom, sortowanie, sweep), bez wymogu `KeyPartitioned`; wyjście posortowane po
-  (chromosom, początek), deklarowane jako uporządkowanie wyjścia.
-- Faza 2 (1 zadanie): `SortPreservingMergeExec` scala P posortowanych strumieni, `FinalMerge`
-  przechodzi strumień raz i skleja przedziały na stykach faz. `n_intervals` sklejanych
-  przedziałów **sumuje się**; `min_dist` i `strict` jak w fazie 1.
-- Wyniki cząstkowe przechodzą przez wymianę Ballisty — to jest złożenie na końcu, dopuszczone
-  wzorcem.
+- `MergeExec`/`SubtractExec` nigdy nie wiszą w drzewie planu (ich `KeyPartitioned` wymusiłoby
+  shuffle). `PartialMerge` tworzy `MergeExec { input: … }` (pola publiczne, `merge.rs:119-127`)
+  wewnątrz `execute()` — bez łatki.
+- Faza 1 (P zadań): wyjście posortowane po (nazwa chromosomu, początek)
+  (`grouped_stream.rs:105-111`), deklarowane jako uporządkowanie wyjścia.
+- Faza 2 (1 zadanie): Ballista tnie etap na `SortPreservingMergeExec` (`planner.rs:263`; pod AQE
+  `ExchangeExec` zachowuje porządek), `FinalMerge` przechodzi strumień raz i skleja przedziały na
+  stykach; `n_intervals` sklejanych przedziałów **sumuje się**.
+- `min_dist ≥ 0` wymagane (dla ujemnych sklejanie dwufazowe nie jest równoważne jednemu
+  przebiegowi; SQL dziś przyjmuje dowolne `i64` — `dist_udtf.rs:89`).
+- Wyniki cząstkowe przechodzą przez wymianę Ballisty — złożenie na końcu, dopuszczone wzorcem.
+  Uwaga: między executorami jadą przez Flight z LZ4 wpisanym na sztywno, niezależnie od
+  ustawienia kodeka.
 
 ### 6.5 Tryb wyniku A
 
-- Każdy silnik konsumuje **pełne paczki wyniku** (wszystkie kolumny kluczowe zmaterializowane —
-  zakaz obcinania projekcji do zera kolumn) tam, gdzie powstają, i liczy wiersze.
-- Przebiegi mierzone: tylko liczba wierszy. Przebieg walidacyjny (pierwszy, niemierzony): liczba
-  wierszy + suma kontrolna (istniejąca definicja z `checksum.rs` / `bench/checksum.py`,
-  niezależna od kolejności i addytywna: sumy częściowe sumują się modulo 2^64), porównana z
-  odniesieniem.
-- Ballista: węzeł `ResultSink` na końcu każdego zadania ostatniego etapu emituje jeden wiersz
-  `{rows[, checksum]}`; klient (`bench_client`) sumuje. Tryb wybierany parametrem zapytania
-  (pole w ładunku `DistPayload`, przenoszone przez kodek).
-- polars-bio: runner iteruje `execute_stream()`, sumuje `num_rows`, paczkę od razu zwalnia
-  (w przebiegu walidacyjnym liczy też sumę kontrolną).
+- Wybierany flagą w ładunku (`DistPayload`), nie przez SQL: przy trybie A schemat dostawcy to
+  `{rows, checksum}`, więc obcinanie projekcji nie może wyzerować kolumn wyniku.
+- `ResultSink` na końcu każdego zadania ostatniego etapu konsumuje **pełne paczki wyniku**,
+  mapuje kolumny na schemat znormalizowany per operacja (w Ruście, jak dziś aliasy SQL w
+  `scenario.rs`, łącznie z zamianą stron w nearest) i emituje jeden wiersz `{rows, checksum}`.
+  Suma kontrolna addytywna (`checksum.rs:79-86`); klient sumuje.
+- Przebiegi mierzone: tylko liczba wierszy; przebieg walidacyjny (pierwszy, niemierzony): liczba
+  wierszy + suma kontrolna porównana z odniesieniem. Harness: `validity.py` (dziś odrzuca raport
+  bez sumy kontrolnej, `:43-44`, i porównuje ją w każdym przebiegu, `:83`) ma akceptować
+  przebiegi mierzone bez sumy; odniesienie bez zmian (`orchestrator.py:432`).
+- `bench_client` w trybie A nie trzyma paczek; runner polars-bio iteruje `execute_stream()`,
+  sumuje `num_rows`, paczkę od razu zwalnia (w walidacji liczy też sumę kontrolną).
 - Czas: od wysłania zapytania do otrzymania końcowych liczb.
-- Dotychczasowa ścieżka „pełny wynik do klienta” (`bench_client --output`, testy poprawności na
-  małych danych porównujące wynik z wyroczniami) **zostaje** — tryb A jest dodatkowym trybem
-  pomiarowym, nie zamiennikiem.
+- Dotychczasowa ścieżka „pełny wynik do klienta” (`--output`, testy poprawności na małych
+  danych) **zostaje**.
 
 ### 6.6 Kopie, IPC, LZ4
 
-- Dane wejściowe i indeks nie przechodzą przez shuffle; jedyne wymiany Ballisty: rekord ścieżki
-  (etap 0 → 1), wiersze `ResultSink`, wyniki cząstkowe merge.
-- `ballista.shuffle.compression.codec=none` w konfiguracji klastra (pojedynczy host; na wielu
-  maszynach do ponownej oceny).
-- Usunięte: `broadcast.rs` (strażnik rozmiaru), ścieżka danych w `codec_io.rs`
-  (`write_batch_ipc`/`read_batch_ipc`/`ipc_len`), zbieranie df2 w schedulerze.
-- **Audyt kopii** (wynik etapu): tabela wszystkich przejść danych w nowych ścieżkach (gdzie, czy
-  kopia, dlaczego) w `TECHNICAL.md` repozytorium `ballista-genomics`. Bez kopii muszą być:
-  wejście sondujące → kernel, ładowanie danych indeksu, wynik → `ResultSink`. Kopie dopuszczalne
-  i opisane: sama budowa indeksu, ewentualny `memcpy` węzłów drzewa raz na proces, sortowanie w
-  fazie 1 merge, budowa kolumn wyniku (z natury nowe dane).
+- Dane wejściowe i indeks nie przechodzą przez shuffle; jedyne wymiany Ballisty: wiersze
+  `ResultSink` i wyniki cząstkowe merge.
+- `ballista.shuffle.compression.codec=none` w konfiguracji klastra (dotyczy zapisu shuffle;
+  pobranie przez Flight i tak kompresuje — nie do zmiany bez forka, istotne tylko dla merge).
+- Usunięte: `broadcast.rs`, ścieżka danych w `codec_io.rs`, zbieranie df2 w schedulerze.
+- **Audyt kopii** (wynik etapu): tabela wszystkich przejść w nowych ścieżkach (gdzie, czy kopia,
+  dlaczego) w `TECHNICAL.md`. Bez kopii muszą być: wejście sondujące → kernel, ładowanie pliku
+  indeksu, wynik → `ResultSink`. Dopuszczalne i opisane: budowa indeksu, sortowanie w fazie 1
+  merge, budowa kolumn wyniku (z natury nowe dane), kopie wewnątrz kerneli, których nie da się
+  usunąć łatką (np. `nearest.rs`), z uzasadnieniem.
 
 ### 6.7 Konfiguracja
 
@@ -281,15 +331,19 @@ i suma kontrolna względem polars-bio.
 |---|---|---|
 | `BIO_INDEX_MODE` | `shared`, `local` | `shared` |
 | `BIO_OVERLAP_INDEX_SIDE` | `smaller`, `right` | `smaller` |
-| `BIO_INDEX_DIR` | katalog wspólnego magazynu | podkatalog katalogu roboczego |
+| `BIO_INDEX_DIR` | katalog wspólny dla wszystkich procesów klastra | wspólny katalog roboczy klastra (dziś cwd procesów, `engines.py:321`), **nie** `--work-dir` executora (osobny dla każdego, `engines.py:300-306`) |
 | `BIO_TARGET_PARTITIONS` | P | jak dziś |
 
-Wszystkie procesy klastra i klient dostają te same wartości (jak `BIO_TARGET_PARTITIONS` dziś);
-wartości trafiają do zapisu wyników serii. Ewentualne dopuszczenie P = 1 (dziś odrzucane, bo
-DataFusion pomijał repartycję haszem) — do decyzji wykonawcy, skoro repartycji już nie ma.
+Wszystkie procesy klastra i klient dostają te same wartości; trafiają do zapisu wyników serii.
+Ewentualne dopuszczenie P = 1 — do decyzji wykonawcy.
 
 ### 6.8 Pomiary
 
+- **Uczciwość kompilacji (zadanie wstępne):** wariant COITree (avx/neon/basic) wybierany jest w
+  czasie kompilacji (`coitrees/src/lib.rs:21-44`); nasz build na WSL x86_64 bez `RUSTFLAGS` daje
+  prawdopodobnie `basic`. Ustalić, jakim wariantem (i z jakimi `target-feature`) zbudowane jest
+  polars-bio z paczki, i zbudować `ballista-genomics` tak samo; zapisać w wynikach serii.
+  Sprawdzić, czy dotyczy to wcześniejszych wyników, i odnotować.
 - Scenariusze jak w `conf/blog/benchmark_single_thread-4tools-benchmark-2026.yaml`
   (polars-bio-bench): overlap, nearest, coverage na 1-2, 2-1, 3-7, 7-3, 7-8, 8-7; subtract na tych
   samych + 5-1; merge na 5, 1, 2, 3, 7, 8.
@@ -297,73 +351,80 @@ DataFusion pomijał repartycję haszem) — do decyzji wykonawcy, skoro repartyc
   Ballista `shared`+`right` (tylko overlap). Sail nie bierze udziału do czasu własnej przebudowy.
 - P jak w dotychczasowej serii scaling; topologia: P executorów po 1 slocie (executor = osobna
   maszyna).
-- Raportowane: czas całkowity; dla Ballisty dodatkowo czas etapu 0 (budowa indeksu), jeśli
-  dostępny z metryk.
+- Raportowane: czas całkowity; dla Ballisty dodatkowo czas budowy indeksu (z metryk/logu węzła).
 - Duże scenariusze (7-8, 8-7, 5-1, merge 5) mogą nie zmieścić się w 5 GB — sprawdzić; niemieszczące
-  się wykluczyć jawnie w konfiguracji serii, nie po cichu.
+  się wykluczyć jawnie w konfiguracji serii.
 - Pomiary do pracy z pełną procedurą (wolna pamięć, przebieg ze swapem nieważny).
-- Konfiguracja serii musi pozwalać na zmienne środowiskowe per wariant (`BIO_INDEX_MODE`,
-  `BIO_OVERLAP_INDEX_SIDE`), przekazywane wszystkim procesom klastra i klientowi.
-- Runner Saila i jego testy w `genomics-engines-bench` bez zmian (muszą dalej przechodzić).
-  Po zmianach w `ballista-genomics` podbić submoduł `engines/ballista-genomics`.
+- Konfiguracja serii obsługuje zmienne środowiskowe per wariant, przekazywane wszystkim procesom.
+- Runner Saila i jego testy w `genomics-engines-bench` bez zmian (muszą przechodzić). Po zmianach
+  w `ballista-genomics` podbić submoduł `engines/ballista-genomics`.
 
 ### 6.9 Testy i dowody
 
 - **Poprawność**: istniejące wyrocznie względem polars-bio dla 5 operacji × oba tryby indeksu ×
   (overlap) obie strony indeksu × P ∈ {2, 3, 4} (3 = podział w środku grupy wierszy).
-- **Przypadki brzegowe**: merge — przedziały na styku zakresów, sumowanie `n_intervals`;
-  subtract — przedziały stykające się (`strict`/`weak`), nakładające się przedziały df2, puste df2,
-  chromosom tylko w df1; overlap — wybór strony przy równej liczbie wierszy.
-- **Dowody rozproszenia** (asercje na EXPLAIN ANALYZE, następcy
-  `test_ballista_distribution_evidence.py`): brak repartycji po chromosomie; w `shared` dokładnie
-  jedna budowa indeksu z liczbą wierszy = |strona indeksowana|; w `local` liczba budów = liczba
-  executorów; etap sondujący ma P zadań o liczbie wierszy wejścia równej ±1; brak danych w planie
-  (plan zadania poniżej kilkudziesięciu KB dla każdej operacji).
-- **Format pliku indeksu**: test w obie strony; odrzucenie niezgodnego nagłówka.
+- **Przypadki brzegowe**: merge — przedziały na styku zakresów, sumowanie `n_intervals`,
+  odrzucenie `min_dist < 0`; subtract — przedziały stykające się (`strict`/`weak`), puste
+  przedziały df2, nakładające się przedziały df2, puste df2, chromosom tylko w df1, dodatkowe
+  kolumny df1, współrzędne poza `i32`; overlap — wybór strony przy równej liczbie wierszy.
+- **Dowody rozproszenia** (EXPLAIN ANALYZE i liczniki węzłów, następcy
+  `test_ballista_distribution_evidence.py`): brak repartycji po chromosomie; plan jednoetapowy
+  (poza merge); w `shared` dokładnie jedna budowa indeksu na zapytanie; w `local` liczba budów =
+  liczba executorów; P zadań z wejściem zgodnym z regułą podziału; brak danych w planie (plan
+  zadania poniżej kilkudziesięciu KB).
+- **Plik-blokada**: współbieżne zadania (jedna budowa), błąd budującego (pozostałe kończą się
+  błędem, nie wiszą), limit czasu.
+- **Format pliku indeksu**: test w obie strony; odrzucenie niezgodnego nagłówka i złego
+  wyrównania; brak kopii przy ładowaniu (`require_alignment = true`).
+- **Łatki logiki**: każda pokryta testem wyroczni pokazującym identyczny wynik z indeksem
+  zbudowanym na miejscu i podanym z zewnątrz.
 - **Pamięć**: RSS executorów nie rośnie między kolejnymi zapytaniami ponad ustalony margines.
 
 ## 7. Decyzje robocze (do potwierdzenia na dalszym etapie)
 
-Realizowane tak jak opisano, ale traktowane jako robocze:
 1. Tryb wyniku A jako główny tryb pomiarów.
 2. Dwa tryby indeksu (`shared`, `local`), oba mierzone.
 3. Strona indeksu w overlap: mniejsze wejście + przełącznik `right`.
-4. Zasada mniejszego wejścia tylko w overlap; w nearest, coverage, subtract — df2 (zamiana stron
-   wymagałaby kroku łączenia na końcu, a w coverage nie jest addytywna).
+4. Zasada mniejszego wejścia tylko w overlap; w nearest, coverage, subtract — df2.
 
 Zmiana którejkolwiek nie powinna wymagać przebudowy architektury — stąd przełączniki.
 
 ## 8. Pozostawione wykonawcy
 
-Nazwy typów i modułów; dokładny układ pliku indeksu; mechanika rejestru indeksów (synchronizacja,
-moment zwolnienia, usuwanie plików); sposób przekazania rekordu z etapu 0 do etapu 1; progi w
-testach (rozmiar planu, margines RSS); zbieranie czasu etapu 0; czy `ResultSink` i tryb wyniku
-idą przez SQL, czy przez ładunek; dopuszczenie P = 1.
+Nazwy typów i modułów; dokładny układ pliku indeksu; szczegóły rejestru indeksów
+(synchronizacja, moment zwolnienia); mechanika oczekiwania na plik (sondowanie/powiadomienie,
+limit czasu); progi w testach (rozmiar planu, margines RSS); zbieranie czasu budowy indeksu;
+dopuszczenie P = 1; dokładny kształt łatek logiki, o ile spełniają wymogi z sekcji 4.
 
 ## 9. Ryzyka
 
-- Serializacja COITree wymaga zvendorowania `coitrees` — łatka musi pozostać minimalna (bez
-  zmiany algorytmu), inaczej porównanie z polars-bio traci sens.
-- Odczyt zakresów wierszy przez Ballistę (plan dostępu niesiony w naszym kodeku) — do sprawdzenia
-  w pierwszej kolejności, bo od tego zależy równy podział.
-- Wymuszenie granicy etapu dla `IndexBuild` i brak zawężania rekordu (sekcja 6.1) — drugie do
-  sprawdzenia na samym początku; bez tego tryb `shared` po cichu buduje indeks P razy.
-- Pamięć maszyny walidacyjnej przy dużych scenariuszach (polars-bio stream, overlap 7-8, P=8:
-  ok. 5 GB szczytu w pomiarach diagnostycznych) i P kopii indeksu, jeśli węzły drzewa nie dadzą
-  się współdzielić bez kopiowania (sekcja 6.3).
-- Stały narzut Ballisty (rząd 0,1 s na zapytanie, teraz dwa etapy) dominuje przy małych parach —
-  oczekiwane i do opisania, nie do „naprawienia”.
+- **Łatki logiki** muszą pozostać minimalne i nie zmieniać algorytmów — inaczej porównanie z
+  polars-bio traci sens; pilnują tego testy wyroczni i opis w `PATCH.md`.
+- **Odczyt zakresów wierszy** przez własny `FileSource` niesiony w kodeku — do sprawdzenia w
+  pierwszej kolejności (prototyp + EXPLAIN na ścieżce AQE).
+- **AQE** może zmieniać kształt planu przy ponownej optymalizacji — testy EXPLAIN na ścieżce AQE.
+- **Pamięć** maszyny walidacyjnej przy dużych scenariuszach (polars-bio stream, overlap 7-8, P=8:
+  ok. 5 GB szczytu w pomiarach diagnostycznych), zwłaszcza gdyby pożyczona pamięć dla indeksu
+  nearest się nie udała.
+- **Blokada pliku** działa na jednym hoście; na wielu maszynach potrzebny inny mechanizm.
+- **Stały narzut** Ballisty (rząd 0,1 s na zapytanie) dominuje przy małych parach — oczekiwane i
+  do opisania.
 
 ## 10. Kolejność prac
 
 0. **Pomiar orientacyjny** (wyrzucany, nie do pracy): obecna Ballista z liczeniem wierszy na
    executorach dla overlap 8-7 przy P=8 — ile zostaje z ok. 30 s bez dostarczania wyniku.
-1. Infrastruktura wspólna: `RowRangeScan`, `ResultSink` + tryb A w `bench_client` i runnerze
-   polars-bio, `codec=none`.
-2. Plik indeksu, łatki serializacji, rejestr w procesie, tryby `shared`/`local`.
-3. overlap (+ wybór strony).
-4. nearest, coverage (usunięcie danych z planu i strażnika).
-5. subtract (wariant b).
-6. merge (dwie fazy).
-7. Audyt kopii, `TECHNICAL.md`, README obu repozytoriów.
-8. Konfiguracja serii w `genomics-engines-bench` i seria pomiarowa.
+   **Ustalenie wariantu COITree** w polars-bio i w naszym buildzie (sekcja 6.8).
+1. Prototyp ryzyk: `RowRangeParquetSource` przez kodek + EXPLAIN na ścieżce AQE (P zadań,
+   każde ze swoją częścią).
+2. Infrastruktura wspólna: `ResultSink` + tryb A w `bench_client`, runnerze polars-bio i
+   `validity.py`; `codec=none`.
+3. Łatki: `coitrees` (repr, surowe części, pamięć pożyczona), łatki logiki w
+   `datafusion-bio-function-ranges`; sekcja „LOGIC PATCHES” w `PATCH.md`.
+4. Plik indeksu, protokół blokady, rejestr w procesie, tryby `shared`/`local`.
+5. overlap (+ wybór strony).
+6. nearest, coverage (usunięcie danych z planu i strażnika).
+7. subtract (wariant b).
+8. merge (dwie fazy).
+9. Audyt kopii, `TECHNICAL.md`, README obu repozytoriów.
+10. Konfiguracja serii w `genomics-engines-bench` i seria pomiarowa.
