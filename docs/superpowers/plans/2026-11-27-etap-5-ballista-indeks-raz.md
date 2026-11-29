@@ -61,7 +61,7 @@ dopiero potem następne zadanie.
 - Modify (tylko jeśli warianty się różnią): `R/.cargo/config.toml` (nowy), `R/TECHNICAL.md` (sekcja „Build configuration”).
 
 **Interfaces:**
-- Produces: liczba „ile zostaje z ~30 s” (do rozmowy, nie do pracy); ustalony wariant COITree i flagi kompilacji używane od Task 1.
+- Produces: liczba „ile zostaje z ~30 s” (liczba diagnostyczna, nie trafia do pracy); ustalony wariant COITree i flagi kompilacji używane od Task 1.
 
 - [ ] **Step 1: Sprawdź wariant COITree w polars-bio i na maszynie**
 
